@@ -874,16 +874,6 @@ public:
 
             // Limit blocks to avoid launch failure
             constexpr uint64_t MAX_BLOCKS = 1ULL << 24;
-            if (blocks > MAX_BLOCKS) {
-                // Process in batches
-                for (uint64_t start = 0; start < totalWork; start += MAX_BLOCKS * threads) {
-                    uint64_t batchWork = std::min((uint64_t)(MAX_BLOCKS * threads), totalWork - start);
-                    uint64_t batchBlocks = (batchWork + threads - 1) / threads;
-
-                    // Note: Need a modified kernel that takes a work offset
-                    // For simplicity, use single launch if possible
-                }
-            }
 
             findKOffsetKernel<<<(uint32_t)std::min(blocks, MAX_BLOCKS), threads>>>(
                 d_roots, numRoots, baseX, baseZ,
@@ -1207,7 +1197,7 @@ public:
         return allSeeds.size();
     }
 
-    void search(int32_t maxRadius, int32_t startX = 0, int32_t startZ = 0) {
+    void search(int32_t maxRadius, int32_t startX = 0, int32_t startZ = 0, bool resumeMode = false) {
         bool unlimited = (maxRadius <= 0);
 
         if (!unlimited && maxRadius > MAX_POSITION_RADIUS) {
@@ -1219,7 +1209,12 @@ public:
         auto startTime = std::chrono::high_resolution_clock::now();
         auto lastPrintTime = startTime;
 
-        if (startX != 0 || startZ != 0) {
+        // In resume mode, the spiral stays centered at (0,0) and we advance to (startX, startZ)
+        // In start mode, the spiral is centered at (startX, startZ)
+        int32_t originX = 0, originZ = 0;
+
+        if (resumeMode && (startX != 0 || startZ != 0)) {
+            // Resume mode: advance spiral from (0,0) until we reach (startX, startZ)
             printf("Resuming from position (%d, %d)...\n", startX, startZ);
             while (unlimited || spiral.radius() <= maxRadius) {
                 if (spiral.x == startX && spiral.z == startZ) break;
@@ -1229,17 +1224,26 @@ public:
                 printf("Warning: position (%d, %d) not found in spiral\n", startX, startZ);
                 return;
             }
+        } else if (startX != 0 || startZ != 0) {
+            // Start mode: center the spiral at (startX, startZ)
+            printf("Starting spiral search centered at (%d, %d)\n", startX, startZ);
+            originX = startX;
+            originZ = startZ;
         }
 
         while (unlimited || spiral.radius() <= maxRadius) {
+            // Compute actual position by adding spiral offset to origin
+            int32_t currentX = originX + spiral.x;
+            int32_t currentZ = originZ + spiral.z;
+
             // Use optimized k-stride enumeration (K_STRIDE-fold faster than brute force)
-            uint64_t found = searchPositionOptimized(spiral.x, spiral.z);
+            uint64_t found = searchPositionOptimized(currentX, currentZ);
 
             totalResultsFound += found;
             totalPositionsProcessed++;
 
             positionLog.seekp(0);
-            positionLog << spiral.x << " " << spiral.z << std::endl;
+            positionLog << currentX << " " << currentZ << std::endl;
             positionLog.flush();
 
             auto now = std::chrono::high_resolution_clock::now();
@@ -1251,14 +1255,14 @@ public:
                 double posPerSec = totalPositionsProcessed / totalElapsed;
 
                 printf("\rPos (%d,%d) r=%d | Positions: %lu | Rate: %.1f/s | Found: %lu    ",
-                       spiral.x, spiral.z, spiral.radius(),
+                       currentX, currentZ, spiral.radius(),
                        (unsigned long)totalPositionsProcessed, posPerSec,
                        (unsigned long)totalResultsFound);
                 fflush(stdout);
 
                 if (found > 0) {
                     printf("\n  -> Found %lu seeds at (%d, %d)!\n",
-                           (unsigned long)found, spiral.x, spiral.z);
+                           (unsigned long)found, currentX, currentZ);
                 }
             }
 
@@ -1451,15 +1455,16 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--test") == 0) return runTest();
         if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
-            printf("Usage: %s [--test] [--radius N] [--start X Z]\n", argv[0]);
+            printf("Usage: %s [--test] [--radius N] [--start X Z] [--resume X Z]\n", argv[0]);
             printf("\nOptimized Hensel + K-Stride: finds lower-bit roots, then uses k-stride optimization.\n");
             printf("K-stride optimization: valid k values satisfy k ≡ offset (mod %llu)\n", (unsigned long long)K_STRIDE);
             printf("This reduces enumeration from 2^%d to 2^%d per root (~%llux speedup).\n",
                    UPPER_BITS, UPPER_BITS - K_STRIDE_BITS, (unsigned long long)K_STRIDE);
             printf("\nOptions:\n");
-            printf("  --test      Run tests\n");
-            printf("  --radius N  Search up to radius N (0 or omit for unlimited)\n");
-            printf("  --start X Z Resume from position (X, Z)\n");
+            printf("  --test       Run tests\n");
+            printf("  --radius N   Search up to radius N (0 or omit for unlimited)\n");
+            printf("  --start X Z  Start spiral centered at (X, Z)\n");
+            printf("  --resume X Z Resume spiral from (0,0) at position (X, Z)\n");
             printf("\nOutput: slime_%dx%d_results.txt\n", PATTERN_SIZE, PATTERN_SIZE);
             printf("Position log: slime_current_position.txt\n");
             return 0;
@@ -1481,6 +1486,7 @@ int main(int argc, char** argv) {
     int32_t searchRadius = 0;
     int32_t startX = 0, startZ = 0;
     bool manualStart = false;
+    bool resumeMode = false;
 
     for (int i = 1; i < argc - 1; i++) {
         if (strcmp(argv[i], "--radius") == 0) {
@@ -1490,6 +1496,13 @@ int main(int argc, char** argv) {
             startX = atoi(argv[i + 1]);
             startZ = atoi(argv[i + 2]);
             manualStart = true;
+            resumeMode = false;
+        }
+        if (strcmp(argv[i], "--resume") == 0 && i + 2 < argc) {
+            startX = atoi(argv[i + 1]);
+            startZ = atoi(argv[i + 2]);
+            manualStart = true;
+            resumeMode = true;
         }
     }
 
@@ -1498,6 +1511,7 @@ int main(int argc, char** argv) {
         if (posFile.is_open()) {
             if (posFile >> startX >> startZ) {
                 printf("Auto-resuming from slime_current_position.txt: (%d, %d)\n", startX, startZ);
+                resumeMode = true;  // Auto-resume uses resume mode
             }
             posFile.close();
         }
@@ -1517,7 +1531,7 @@ int main(int argc, char** argv) {
     printf("\n");
 
     OptimizedHenselSlimeSearcher searcher;
-    searcher.search(searchRadius, startX, startZ);
+    searcher.search(searchRadius, startX, startZ, resumeMode);
 
     printf("\nComplete. Positions: %lu, Results: %lu\n",
            (unsigned long)searcher.getPositionsProcessed(),
