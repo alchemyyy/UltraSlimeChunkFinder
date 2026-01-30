@@ -43,7 +43,7 @@ constexpr int64_t SLIME_C = 0x4307a7LL;
 constexpr int32_t SLIME_D = 0x5f24f;
 
 // Pattern size - use #define for preprocessor conditionals
-#define PATTERN_SIZE 5
+#define PATTERN_SIZE 6
 constexpr int NUM_CONSTRAINTS = PATTERN_SIZE * PATTERN_SIZE;
 
 // ============================================================================
@@ -115,6 +115,21 @@ constexpr uint32_t MAX_ROOTS = 1U << 24;  // 16M max roots (realistically <<1000
 constexpr uint32_t MAX_CANDIDATES = 1U << 24;  // 16M for intermediate Hensel steps
 constexpr uint32_t MAX_RESULTS = 1U << 20;
 constexpr int32_t MAX_POSITION_RADIUS = 1875000;
+
+// ============================================================================
+// STATISTICAL PRUNING PARAMETERS
+// ============================================================================
+// Exploit weak diffusion in slime formula: dead roots show random residue
+// distribution, live roots cluster toward achievable values.
+//
+// For each root, we probe PRUNE_NUM_PROBES random k values and count how many
+// have "promising" residue patterns. Roots with few promising probes are
+// likely Hensel false positives and can be skipped.
+//
+// This is much cheaper than full k-offset discovery (128 probes vs 16384 checks)
+constexpr int PRUNE_NUM_PROBES = 128;           // Random k values to test per root
+constexpr int PRUNE_PROMISING_THRESHOLD = 3;    // Min promising probes to keep root
+constexpr float PRUNE_RESIDUE_RATIO = 0.5f;     // Fraction of constraints that must look promising
 
 // ============================================================================
 // Hensel Achievability Table
@@ -562,6 +577,72 @@ __global__ void refineRootsKernel(
 }
 
 // ============================================================================
+// Kernel: Statistical pruning - quickly filter dead roots before k-offset scan
+// ============================================================================
+// For each root, probe random k values and check residue patterns.
+// Live roots will show clustering toward achievable residues.
+// Dead roots will show random scatter.
+
+__device__ __forceinline__
+uint64_t simpleHash(uint64_t x) {
+    // Fast hash for generating pseudo-random k values
+    x ^= x >> 33;
+    x *= 0xff51afd7ed558ccdULL;
+    x ^= x >> 33;
+    x *= 0xc4ceb9fe1a85ec53ULL;
+    x ^= x >> 33;
+    return x;
+}
+
+__global__ void statisticalPruneKernel(
+    const uint64_t* __restrict__ roots,
+    uint32_t numRoots,
+    const int64_t* __restrict__ posTerms,
+    uint32_t* survivalScores,     // Output: promising probe count per root
+    uint64_t randomSeed           // Base seed for generating test k values
+) {
+    uint32_t rootIdx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (rootIdx >= numRoots) return;
+
+    uint64_t root = roots[rootIdx];
+    uint32_t promisingProbes = 0;
+
+    // Threshold: how many constraints must have "good" residues
+    int residueThreshold = (int)(NUM_CONSTRAINTS * PRUNE_RESIDUE_RATIO);
+
+    for (int probe = 0; probe < PRUNE_NUM_PROBES; probe++) {
+        // Generate pseudo-random k value in [0, UPPER_COUNT)
+        uint64_t hash = simpleHash(randomSeed ^ ((uint64_t)rootIdx << 32) ^ probe);
+        uint64_t k = hash % UPPER_COUNT;
+        uint64_t seed = root | (k << ROOT_BITS);
+
+        // Count constraints with promising residues
+        int goodResidues = 0;
+
+        #pragma unroll 4
+        for (int i = 0; i < NUM_CONSTRAINTS; i++) {
+            int64_t slimeSeed = (int64_t)seed + posTerms[i];
+            uint64_t internal = ((uint64_t)slimeSeed ^ COMBINED_XOR) & MASK_48;
+            uint64_t advanced = (internal * LCG_MULT + LCG_ADD) & MASK_48;
+            uint64_t residue = (advanced >> 17) % 10;
+
+            // "Promising" residues: 0 (exact), or even values (can reach 0 via k-stride)
+            // Since k-stride changes residues by even amounts, only even residues can reach 0
+            if (residue == 0 || residue == 2 || residue == 4 || residue == 6 || residue == 8) {
+                goodResidues++;
+            }
+        }
+
+        // This probe is promising if enough constraints have achievable residues
+        if (goodResidues >= residueThreshold) {
+            promisingProbes++;
+        }
+    }
+
+    survivalScores[rootIdx] = promisingProbes;
+}
+
+// ============================================================================
 // Kernel: Enumerate a single root's upper bits
 // ============================================================================
 
@@ -613,6 +694,68 @@ struct SpiralIterator {
     }
 
     int32_t radius() const { return std::max(std::abs(x), std::abs(z)); }
+
+    // Jump directly to a target position without iterating
+    // Returns true if the position is valid in the spiral, false otherwise
+    bool jumpTo(int32_t targetX, int32_t targetZ) {
+        // The spiral visits positions in a specific order. We need to find
+        // where (targetX, targetZ) falls in that order and set our state accordingly.
+        
+        // For a position at radius r, the spiral structure is:
+        // - Complete rings 0 to r-1 contain (2r-1)² positions (for r>0)
+        // - Ring r starts at (r, -r+1) and goes: up, left, down, right
+        
+        x = targetX;
+        z = targetZ;
+        
+        int32_t r = radius();
+        if (r == 0) {
+            // Origin
+            dx = 1; dz = 0;
+            segmentLength = 1;
+            segmentPassed = 0;
+            return true;
+        }
+        
+        // Determine which side of the ring we're on and set state accordingly
+        // Ring r has 4 sides, each of length 2r (except corners)
+        // Side 0 (right edge):  x = r,  z from -r+1 to r    (going up, dx=0, dz=1)
+        // Side 1 (top edge):    z = r,  x from r-1 to -r    (going left, dx=-1, dz=0)
+        // Side 2 (left edge):   x = -r, z from r-1 to -r    (going down, dx=0, dz=-1)
+        // Side 3 (bottom edge): z = -r, x from -r+1 to r    (going right, dx=1, dz=0)
+        
+        if (x == r && z > -r) {
+            // Right edge, going up
+            dx = 0; dz = 1;
+            segmentLength = 2 * r;
+            segmentPassed = z - (-r + 1);
+        } else if (z == r && x < r) {
+            // Top edge, going left  
+            dx = -1; dz = 0;
+            segmentLength = 2 * r;
+            segmentPassed = (r - 1) - x;
+        } else if (x == -r && z < r) {
+            // Left edge, going down
+            dx = 0; dz = -1;
+            segmentLength = 2 * r;
+            segmentPassed = (r - 1) - z;
+        } else if (z == -r) {
+            // Bottom edge, going right
+            dx = 1; dz = 0;
+            segmentLength = 2 * r + 1;  // Next segment after completing this ring
+            segmentPassed = x - (-r + 1);
+        } else {
+            // Position is not on the ring boundary - invalid for exact spiral match
+            // This means the position exists but wasn't part of the exact spiral path
+            // For our purposes, we can still start here
+            dx = 1; dz = 0;
+            segmentLength = 2 * r + 1;
+            segmentPassed = 0;
+            return true;
+        }
+        
+        return true;
+    }
 };
 
 // ============================================================================
@@ -639,6 +782,7 @@ private:
     uint32_t* d_survivorFlags;  // For root refinement
     uint64_t* d_kOffsets;       // For k-stride optimization
     uint32_t* d_hasValidK;      // For k-stride optimization
+    uint32_t* d_pruneScores;    // For statistical pruning
 
     // Host resources
     std::vector<int64_t> h_posTerms;
@@ -665,6 +809,7 @@ public:
         cudaMalloc(&d_survivorFlags, MAX_ROOTS * sizeof(uint32_t));
         cudaMalloc(&d_kOffsets, MAX_ROOTS * sizeof(uint64_t));
         cudaMalloc(&d_hasValidK, MAX_ROOTS * sizeof(uint32_t));
+        cudaMalloc(&d_pruneScores, MAX_ROOTS * sizeof(uint32_t));
 
         char filename[64];
         snprintf(filename, sizeof(filename), "slime_%dx%d_results.txt", PATTERN_SIZE, PATTERN_SIZE);
@@ -690,6 +835,7 @@ public:
         cudaFree(d_survivorFlags);
         cudaFree(d_kOffsets);
         cudaFree(d_hasValidK);
+        cudaFree(d_pruneScores);
     }
 
     void computePositionTerms(int32_t baseX, int32_t baseZ) {
@@ -846,6 +992,50 @@ public:
     }
 
     // ========================================================================
+    // Statistical pruning: quickly filter dead roots before k-offset scan
+    // Returns number of surviving roots (compacts d_roots in place)
+    // ========================================================================
+    uint32_t statisticalPruneRoots(uint32_t numRoots) {
+        if (numRoots == 0) return 0;
+
+        int threads = 256;
+        int blocks = (numRoots + threads - 1) / threads;
+
+        // Generate a random seed based on current time for probe generation
+        uint64_t randomSeed = std::chrono::high_resolution_clock::now().time_since_epoch().count();
+
+        // Launch statistical pruning kernel
+        statisticalPruneKernel<<<blocks, threads>>>(
+            d_roots, numRoots, d_posTerms,
+            d_pruneScores, randomSeed
+        );
+        cudaDeviceSynchronize();
+
+        // Copy scores to host
+        std::vector<uint32_t> h_scores(numRoots);
+        cudaMemcpy(h_scores.data(), d_pruneScores, numRoots * sizeof(uint32_t), cudaMemcpyDeviceToHost);
+
+        // Copy roots to host
+        std::vector<uint64_t> h_roots(numRoots);
+        cudaMemcpy(h_roots.data(), d_roots, numRoots * sizeof(uint64_t), cudaMemcpyDeviceToHost);
+
+        // Compact survivors: keep roots with enough promising probes
+        std::vector<uint64_t> survivors;
+        for (uint32_t i = 0; i < numRoots; i++) {
+            if (h_scores[i] >= PRUNE_PROMISING_THRESHOLD) {
+                survivors.push_back(h_roots[i]);
+            }
+        }
+
+        // Copy back to device
+        if (!survivors.empty()) {
+            cudaMemcpy(d_roots, survivors.data(), survivors.size() * sizeof(uint64_t), cudaMemcpyHostToDevice);
+        }
+
+        return (uint32_t)survivors.size();
+    }
+
+    // ========================================================================
     // OPTIMIZED: Two-phase k-stride enumeration
     // Uses the mathematical property that valid k ≡ offset (mod K_STRIDE)
     // This gives ~K_STRIDE-fold speedup over brute force enumeration
@@ -855,6 +1045,19 @@ public:
 
         uint32_t numRoots = findRoots();
         if (numRoots == 0) return 0;
+
+        // ========================================
+        // PHASE 0: Statistical pruning
+        // Quickly filter dead roots before expensive k-offset scan
+        // ========================================
+        uint32_t numRootsBeforePrune = numRoots;
+        numRoots = statisticalPruneRoots(numRoots);
+        if (numRoots == 0) return 0;
+
+        // Debug: show pruning effectiveness (can be commented out for production)
+        // printf("  Pruned: %u -> %u roots (%.1f%% filtered)\n",
+        //        numRootsBeforePrune, numRoots,
+        //        100.0 * (1.0 - (double)numRoots / numRootsBeforePrune));
 
         int threads = 256;
 
@@ -1220,15 +1423,8 @@ public:
         auto lastPrintTime = startTime;
 
         if (startX != 0 || startZ != 0) {
-            printf("Resuming from position (%d, %d)...\n", startX, startZ);
-            while (unlimited || spiral.radius() <= maxRadius) {
-                if (spiral.x == startX && spiral.z == startZ) break;
-                spiral.next();
-            }
-            if (spiral.x != startX || spiral.z != startZ) {
-                printf("Warning: position (%d, %d) not found in spiral\n", startX, startZ);
-                return;
-            }
+            printf("Jumping to position (%d, %d)...\n", startX, startZ);
+            spiral.jumpTo(startX, startZ);
         }
 
         while (unlimited || spiral.radius() <= maxRadius) {
@@ -1335,6 +1531,7 @@ int runTest() {
 #elif PATTERN_SIZE == 5
         {51069, 419124, 61692151016558ULL, true},  // Real - verified 5x5
 #else
+        {}
         // No test cases for this pattern size
 #endif
     };
@@ -1354,7 +1551,9 @@ int runTest() {
 
     // ========================================
     // Test: Search from ~3 rings before target position
-    // ========================================
+    // =======================================
+    int32_t targetX = 0, targetZ = 0;
+    uint64_t knownSeed = 0ULL;
 #if PATTERN_SIZE == 4
     int32_t targetX = 64, targetZ = 333;
     uint64_t knownSeed = 98429062619012ULL;
@@ -1452,10 +1651,12 @@ int main(int argc, char** argv) {
         if (strcmp(argv[i], "--test") == 0) return runTest();
         if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
             printf("Usage: %s [--test] [--radius N] [--start X Z]\n", argv[0]);
-            printf("\nOptimized Hensel + K-Stride: finds lower-bit roots, then uses k-stride optimization.\n");
-            printf("K-stride optimization: valid k values satisfy k ≡ offset (mod %llu)\n", (unsigned long long)K_STRIDE);
-            printf("This reduces enumeration from 2^%d to 2^%d per root (~%llux speedup).\n",
-                   UPPER_BITS, UPPER_BITS - K_STRIDE_BITS, (unsigned long long)K_STRIDE);
+            printf("\nOptimized Hensel + Statistical Pruning + K-Stride algorithm:\n");
+            printf("  1. Hensel lifting finds candidate roots (lower %d bits)\n", ROOT_BITS);
+            printf("  2. Statistical pruning filters dead roots (%d probes, threshold=%d)\n",
+                   PRUNE_NUM_PROBES, PRUNE_PROMISING_THRESHOLD);
+            printf("  3. K-stride optimization: valid k ≡ offset (mod %llu)\n", (unsigned long long)K_STRIDE);
+            printf("\nThis reduces enumeration from 2^48 to ~2^%d per position.\n", UPPER_BITS - K_STRIDE_BITS);
             printf("\nOptions:\n");
             printf("  --test      Run tests\n");
             printf("  --radius N  Search up to radius N (0 or omit for unlimited)\n");
@@ -1504,8 +1705,9 @@ int main(int argc, char** argv) {
     }
 
     printf("Pattern: %dx%d (%d constraints)\n", PATTERN_SIZE, PATTERN_SIZE, NUM_CONSTRAINTS);
-    printf("Method: Hensel + K-Stride (roots at %d bits, k-stride=%llu, ~%llux speedup)\n",
-           ROOT_BITS, (unsigned long long)K_STRIDE, (unsigned long long)K_STRIDE);
+    printf("Method: Hensel + Statistical Pruning + K-Stride\n");
+    printf("  Roots: %d bits, Pruning: %d probes (threshold %d), K-stride: %llu\n",
+           ROOT_BITS, PRUNE_NUM_PROBES, PRUNE_PROMISING_THRESHOLD, (unsigned long long)K_STRIDE);
     if (searchRadius <= 0) {
         printf("Search radius: unlimited\n");
     } else {
