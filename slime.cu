@@ -43,7 +43,7 @@ constexpr int64_t SLIME_C = 0x4307a7LL;
 constexpr int32_t SLIME_D = 0x5f24f;
 
 // Pattern size - use #define for preprocessor conditionals
-#define PATTERN_SIZE 5
+#define PATTERN_SIZE 4
 constexpr int NUM_CONSTRAINTS = PATTERN_SIZE * PATTERN_SIZE;
 
 // ============================================================================
